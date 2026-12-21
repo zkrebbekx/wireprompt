@@ -136,7 +136,8 @@ func isLocalHost(hostport string) bool {
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(indexHTML)
+	// A write error means the client went away; there is no one to tell.
+	_, _ = w.Write(indexHTML)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -157,10 +158,11 @@ func parseSince(v string) time.Time {
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	beforeID, _ := strconv.ParseInt(q.Get("before_id"), 10, 64)
-	recs, err := s.store.List(store.ListOptions{
+	recs, err := s.store.List(ctx, store.ListOptions{
 		Session:  q.Get("session"),
 		Model:    q.Get("model"),
 		Provider: q.Get("provider"),
@@ -253,18 +255,20 @@ func estimateComposition(body []byte, totalInput int64) *Composition {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return
 	}
-	rec, err := s.store.Get(id)
+	rec, err := s.store.Get(ctx, id)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	type detail struct {
 		store.Record
+
 		RequestBodyText  string       `json:"request_body_text"`
 		ResponseBodyText string       `json:"response_body_text"`
 		Composition      *Composition `json:"composition,omitempty"`
@@ -277,7 +281,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		ResponseBodyText: string(rec.ResponseBody),
 		Composition:      estimateComposition(rec.RequestBody, totalInput),
 	}
-	if prev, err := s.store.PrevInSession(rec.Session, rec.ID); err == nil {
+	if prev, err := s.store.PrevInSession(ctx, rec.Session, rec.ID); err == nil {
 		d.PrevID = prev.ID
 	}
 	d.RequestBody, d.ResponseBody = nil, nil
@@ -296,10 +300,10 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		RequestBody string `json:"request_body"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&payload); err == nil && payload.RequestBody != "" {
+	if decErr := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&payload); decErr == nil && payload.RequestBody != "" {
 		override = []byte(payload.RequestBody)
 	}
-	rec, err := s.proxy.Replay(id, override)
+	rec, err := s.proxy.Replay(r.Context(), id, override)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -314,8 +318,9 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	rows, err := s.store.Sessions(parseSince(r.URL.Query().Get("since")), limit)
+	rows, err := s.store.Sessions(ctx, parseSince(r.URL.Query().Get("since")), limit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -327,7 +332,8 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.store.Stats(r.URL.Query().Get("by"), parseSince(r.URL.Query().Get("since")))
+	ctx := r.Context()
+	rows, err := s.store.Stats(ctx, r.URL.Query().Get("by"), parseSince(r.URL.Query().Get("since")))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -356,22 +362,33 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-keepalive.C:
-			w.Write([]byte(": keepalive\n\n"))
+			// A write error means the client went away.
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case rec := <-ch:
 			data, err := json.Marshal(rec)
 			if err != nil {
 				continue
 			}
-			w.Write([]byte("data: "))
-			w.Write(data)
-			w.Write([]byte("\n\n"))
+			event := make([]byte, 0, len(data)+8)
+			event = append(append(append(event, "data: "...), data...), "\n\n"...)
+			if _, err := w.Write(event); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "encode response: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	// A write error means the client went away; there is no one to tell.
+	_, _ = w.Write(append(b, '\n'))
 }

@@ -2,14 +2,17 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	// Registers the pure-Go "sqlite" driver with database/sql.
 	_ "modernc.org/sqlite"
 )
 
@@ -35,13 +38,13 @@ type Record struct {
 	ToolNames        []string  `json:"tool_names,omitempty"`
 	// ReqHeaders holds a small allowlist of behavior-affecting request
 	// headers (anthropic-beta, anthropic-version, …) — never credentials.
-	ReqHeaders map[string]string `json:"req_headers,omitempty"`
-	CostUSD          float64   `json:"cost_usd"`
-	SavedUSD         float64   `json:"saved_usd"`
-	Priced           bool      `json:"priced"`
-	RequestBody      []byte    `json:"request_body,omitempty"`
-	ResponseBody     []byte    `json:"response_body,omitempty"`
-	Error            string    `json:"error,omitempty"`
+	ReqHeaders   map[string]string `json:"req_headers,omitempty"`
+	CostUSD      float64           `json:"cost_usd"`
+	SavedUSD     float64           `json:"saved_usd"`
+	Priced       bool              `json:"priced"`
+	RequestBody  []byte            `json:"request_body,omitempty"`
+	ResponseBody []byte            `json:"response_body,omitempty"`
+	Error        string            `json:"error,omitempty"`
 }
 
 // StatRow is one aggregation bucket from Stats.
@@ -91,7 +94,11 @@ func DefaultPath() (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	os.Chmod(dir, 0o700)
+	// MkdirAll keeps the mode of a directory that already exists. A
+	// directory needs the execute bit, so owner-only is 0o700, not 0o600.
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: see above.
+		return "", err
+	}
 	return filepath.Join(dir, "wireprompt.db"), nil
 }
 
@@ -128,6 +135,19 @@ CREATE INDEX IF NOT EXISTS idx_requests_session_id ON requests(session, id);
 CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model);
 `
 
+// statsTail is the part of every Stats query after its group key.
+const statsTail = `, COUNT(*), SUM(input_tokens), SUM(output_tokens),
+		SUM(cache_read_tokens), SUM(cache_write_tokens + cache_write_1h_tokens),
+		SUM(cost_usd), SUM(saved_usd), SUM(1 - priced)
+		FROM requests WHERE started_at_ms >= ? GROUP BY 1 ORDER BY 7 DESC`
+
+// The Stats query of each grouping.
+const (
+	statsByModel   = `SELECT model` + statsTail
+	statsBySession = `SELECT session` + statsTail
+	statsByDay     = `SELECT date(started_at_ms/1000, 'unixepoch')` + statsTail
+)
+
 const ftsSchema = `
 CREATE VIRTUAL TABLE IF NOT EXISTS requests_fts USING fts5(
 	request_body, response_body, content='requests', content_rowid='id'
@@ -149,7 +169,7 @@ END;
 `
 
 // Open opens (creating or migrating if needed) the database at path.
-func Open(path string) (*Store, error) {
+func Open(ctx context.Context, path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
@@ -158,115 +178,84 @@ func Open(path string) (*Store, error) {
 	// SQLITE_BUSY under concurrent captures.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
-		db.Close()
-		return nil, err
+	if err := s.migrate(ctx); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	// FTS5 is compiled into modernc sqlite; if this ever fails we fall back
 	// to LIKE-based search transparently.
-	if _, err := db.Exec(ftsSchema); err == nil {
+	if _, err := db.ExecContext(ctx, ftsSchema); err == nil {
 		s.fts = true
 	}
 	// The database holds prompt bodies — owner-only.
-	os.Chmod(path, 0o600)
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
 	return s, nil
 }
 
-func (s *Store) migrate() error {
-	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version == 2 {
-		if _, err := s.db.Exec(`ALTER TABLE requests ADD COLUMN req_headers TEXT NOT NULL DEFAULT '{}'`); err != nil {
-			return fmt.Errorf("migrate v2→v3: %w", err)
-		}
-		_, err := s.db.Exec("PRAGMA user_version = 3")
-		return err
-	}
-	if version >= 3 {
-		return nil
-	}
-	// Detect a v1 database: requests table exists with TEXT started_at.
-	var hasV1 bool
-	var ddl string
-	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='requests'`).Scan(&ddl)
-	if err == nil && strings.Contains(ddl, "started_at TEXT") {
-		hasV1 = true
-	}
-	// The whole migration is one transaction: an interruption rolls back to
-	// the untouched v1 state instead of stranding rows in a renamed table.
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if hasV1 {
-		if _, err := tx.Exec("ALTER TABLE requests RENAME TO requests_v1"); err != nil {
-			return fmt.Errorf("migrate v1→v2: %w", err)
-		}
-	}
-	if _, err := tx.Exec(schemaV2); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
-	}
-	if hasV1 {
-		if err := copyV1(tx); err != nil {
-			return fmt.Errorf("migrate v1 rows: %w", err)
-		}
-		if _, err := tx.Exec("DROP TABLE requests_v1"); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec("PRAGMA user_version = 3"); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func copyV1(tx *sql.Tx) error {
-	rows, err := tx.Query(`SELECT started_at, duration_ms, ttft_ms, session,
+func copyV1(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT started_at, duration_ms, ttft_ms, session,
 		provider, model, method, path, status, streamed, input_tokens,
 		output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
 		request_body, response_body, error FROM requests_v1 ORDER BY id`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	type v1row struct {
-		started                                       string
-		durMS, ttftMS                                 int64
-		session, provider, model, method, path, errS  string
-		status                                        int
-		streamed                                      bool
-		in, out, cr, cw                               int64
-		cost                                          float64
-		reqB, respB                                   []byte
+		started                                      string
+		durMS, ttftMS                                int64
+		session, provider, model, method, path, errS string
+		status                                       int
+		streamed                                     bool
+		in, out, cr, cw                              int64
+		cost                                         float64
+		reqB, respB                                  []byte
 	}
 	var all []v1row
 	for rows.Next() {
 		var r v1row
-		if err := rows.Scan(&r.started, &r.durMS, &r.ttftMS, &r.session, &r.provider,
+		err = rows.Scan(&r.started, &r.durMS, &r.ttftMS, &r.session, &r.provider,
 			&r.model, &r.method, &r.path, &r.status, &r.streamed, &r.in, &r.out,
-			&r.cr, &r.cw, &r.cost, &r.reqB, &r.respB, &r.errS); err != nil {
+			&r.cr, &r.cw, &r.cost, &r.reqB, &r.respB, &r.errS)
+		if err != nil {
 			return err
 		}
 		all = append(all, r)
 	}
-	if err := rows.Err(); err != nil {
+	err = rows.Err()
+	if err != nil {
 		return err
 	}
-	for _, r := range all {
+	for i := range all {
+		r := &all[i]
 		t, _ := time.Parse(time.RFC3339Nano, r.started)
-		if _, err := tx.Exec(`INSERT INTO requests (started_at_ms, duration_ms,
+		_, err = tx.ExecContext(ctx, `INSERT INTO requests (started_at_ms, duration_ms,
 			ttft_ms, session, provider, model, method, path, status, streamed,
 			input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
 			cost_usd, request_body, response_body, error)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			t.UnixMilli(), r.durMS, r.ttftMS, r.session, r.provider, r.model,
 			r.method, r.path, r.status, r.streamed, r.in, r.out, r.cr, r.cw,
-			r.cost, r.reqB, r.respB, r.errS); err != nil {
+			r.cost, r.reqB, r.respB, r.errS)
+		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// closeRows closes rows on a read path. rows.Err reports a read failure, so
+// the Close error adds nothing.
+func closeRows(rows *sql.Rows) { _ = rows.Close() }
+
+// decodeColumns fills the JSON-encoded columns of r.
+func decodeColumns(r *Record, toolNames, reqHeaders string) error {
+	if err := json.Unmarshal([]byte(toolNames), &r.ToolNames); err != nil {
+		return fmt.Errorf("request %d: tool_names: %w", r.ID, err)
+	}
+	if err := json.Unmarshal([]byte(reqHeaders), &r.ReqHeaders); err != nil {
+		return fmt.Errorf("request %d: req_headers: %w", r.ID, err)
 	}
 	return nil
 }
@@ -297,8 +286,8 @@ func marshalJSON(m map[string]string) string {
 }
 
 // Insert persists a record and sets its ID.
-func (s *Store) Insert(r *Record) error {
-	res, err := s.db.Exec(`INSERT INTO requests
+func (s *Store) Insert(ctx context.Context, r *Record) error {
+	res, err := s.db.ExecContext(ctx, `INSERT INTO requests
 		(started_at_ms, duration_ms, ttft_ms, session, provider, model, method,
 		 path, status, streamed, input_tokens, output_tokens, cache_read_tokens,
 		 cache_write_tokens, cache_write_1h_tokens, tool_calls, tool_names,
@@ -334,7 +323,7 @@ const listCols = `id, started_at_ms, duration_ms, ttft_ms, session, provider,
 	cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, tool_calls,
 	tool_names, req_headers, cost_usd, saved_usd, priced, error`
 
-func scanListRow(rows interface{ Scan(...any) error }) (Record, error) {
+func scanListRow(rows interface{ Scan(dest ...any) error }) (Record, error) {
 	var r Record
 	var startedMS int64
 	var toolNames, reqHeaders string
@@ -347,13 +336,12 @@ func scanListRow(rows interface{ Scan(...any) error }) (Record, error) {
 		return r, err
 	}
 	r.StartedAt = time.UnixMilli(startedMS).UTC()
-	json.Unmarshal([]byte(toolNames), &r.ToolNames)
-	json.Unmarshal([]byte(reqHeaders), &r.ReqHeaders)
-	return r, nil
+	err = decodeColumns(&r, toolNames, reqHeaders)
+	return r, err
 }
 
 // List returns recent records without bodies, newest first.
-func (s *Store) List(o ListOptions) ([]Record, error) {
+func (s *Store) List(ctx context.Context, o ListOptions) ([]Record, error) {
 	if o.Limit <= 0 || o.Limit > 1000 {
 		o.Limit = 200
 	}
@@ -398,11 +386,11 @@ func (s *Store) List(o ListOptions) ([]Record, error) {
 	q += " ORDER BY id DESC LIMIT ?"
 	args = append(args, o.Limit)
 
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	var out []Record
 	for rows.Next() {
 		r, err := scanListRow(rows)
@@ -425,8 +413,8 @@ func ftsQuote(q string) string {
 }
 
 // Get returns one record including bodies.
-func (s *Store) Get(id int64) (*Record, error) {
-	row := s.db.QueryRow("SELECT "+listCols+", request_body, response_body FROM requests WHERE id = ?", id)
+func (s *Store) Get(ctx context.Context, id int64) (*Record, error) {
+	row := s.db.QueryRowContext(ctx, "SELECT "+listCols+", request_body, response_body FROM requests WHERE id = ?", id)
 	var r Record
 	var startedMS int64
 	var toolNames, reqHeaders string
@@ -439,50 +427,48 @@ func (s *Store) Get(id int64) (*Record, error) {
 		return nil, err
 	}
 	r.StartedAt = time.UnixMilli(startedMS).UTC()
-	json.Unmarshal([]byte(toolNames), &r.ToolNames)
-	json.Unmarshal([]byte(reqHeaders), &r.ReqHeaders)
+	if err := decodeColumns(&r, toolNames, reqHeaders); err != nil {
+		return nil, err
+	}
 	return &r, nil
 }
 
 // PrevInSession returns the most recent record in the same session before id,
 // with bodies — used for turn-delta computation.
-func (s *Store) PrevInSession(session string, beforeID int64) (*Record, error) {
+func (s *Store) PrevInSession(ctx context.Context, session string, beforeID int64) (*Record, error) {
 	var id int64
-	err := s.db.QueryRow(`SELECT id FROM requests WHERE session = ? AND id < ?
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM requests WHERE session = ? AND id < ?
 		ORDER BY id DESC LIMIT 1`, session, beforeID).Scan(&id)
 	if err != nil {
 		return nil, err
 	}
-	return s.Get(id)
+	return s.Get(ctx, id)
 }
 
 // Stats aggregates by "model", "session" or "day" since the given time
 // (zero time = all history).
-func (s *Store) Stats(groupBy string, since time.Time) ([]StatRow, error) {
-	var key string
+func (s *Store) Stats(ctx context.Context, groupBy string, since time.Time) ([]StatRow, error) {
+	var q string
 	switch groupBy {
 	case "session":
-		key = "session"
+		q = statsBySession
 	case "day":
-		key = "date(started_at_ms/1000, 'unixepoch')"
+		q = statsByDay
 	default:
-		key = "model"
+		q = statsByModel
 	}
-	q := fmt.Sprintf(`SELECT %s, COUNT(*), SUM(input_tokens), SUM(output_tokens),
-		SUM(cache_read_tokens), SUM(cache_write_tokens + cache_write_1h_tokens),
-		SUM(cost_usd), SUM(saved_usd), SUM(1 - priced)
-		FROM requests WHERE started_at_ms >= ? GROUP BY 1 ORDER BY 7 DESC`, key)
-	rows, err := s.db.Query(q, sinceMS(since))
+	rows, err := s.db.QueryContext(ctx, q, sinceMS(since))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	var out []StatRow
 	for rows.Next() {
 		var r StatRow
-		if err := rows.Scan(&r.Key, &r.Requests, &r.InputTokens, &r.OutputTokens,
+		err = rows.Scan(&r.Key, &r.Requests, &r.InputTokens, &r.OutputTokens,
 			&r.CacheReadTokens, &r.CacheWriteTokens, &r.CostUSD, &r.SavedUSD,
-			&r.Unpriced); err != nil {
+			&r.Unpriced)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -498,11 +484,11 @@ func sinceMS(t time.Time) int64 {
 }
 
 // Sessions returns per-session rollups, most recent activity first.
-func (s *Store) Sessions(since time.Time, limit int) ([]SessionRow, error) {
+func (s *Store) Sessions(ctx context.Context, since time.Time, limit int) ([]SessionRow, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.Query(`SELECT session, COUNT(*), MIN(started_at_ms),
+	rows, err := s.db.QueryContext(ctx, `SELECT session, COUNT(*), MIN(started_at_ms),
 		MAX(started_at_ms), SUM(input_tokens), SUM(output_tokens),
 		SUM(cache_read_tokens), SUM(cache_write_tokens + cache_write_1h_tokens),
 		SUM(cost_usd), SUM(saved_usd)
@@ -512,14 +498,15 @@ func (s *Store) Sessions(since time.Time, limit int) ([]SessionRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	var out []SessionRow
 	for rows.Next() {
 		var r SessionRow
 		var firstMS, lastMS int64
-		if err := rows.Scan(&r.Session, &r.Requests, &firstMS, &lastMS,
+		err = rows.Scan(&r.Session, &r.Requests, &firstMS, &lastMS,
 			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens,
-			&r.CacheWriteTokens, &r.CostUSD, &r.SavedUSD); err != nil {
+			&r.CacheWriteTokens, &r.CostUSD, &r.SavedUSD)
+		if err != nil {
 			return nil, err
 		}
 		r.FirstAt = time.UnixMilli(firstMS).UTC()
@@ -530,23 +517,114 @@ func (s *Store) Sessions(since time.Time, limit int) ([]SessionRow, error) {
 		return nil, err
 	}
 	for i := range out {
-		if err := s.enrichSession(&out[i]); err != nil {
+		if err := s.enrichSession(ctx, &out[i]); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
+// PruneOptions says how Prune removes old records.
+type PruneOptions struct {
+	// BodiesOnly nulls the bodies instead of deleting the rows.
+	BodiesOnly bool
+	// Vacuum reclaims disk space afterwards. It blocks the database, so
+	// callers on the startup path leave it false.
+	Vacuum bool
+}
+
+// Prune deletes records older than cutoff, as o says, and returns the
+// affected row count.
+func (s *Store) Prune(ctx context.Context, cutoff time.Time, o PruneOptions) (int64, error) {
+	var res sql.Result
+	var err error
+	if o.BodiesOnly {
+		res, err = s.db.ExecContext(ctx, `UPDATE requests SET request_body = NULL,
+			response_body = NULL WHERE started_at_ms < ?`, cutoff.UnixMilli())
+	} else {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM requests WHERE started_at_ms < ?`, cutoff.UnixMilli())
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	// Stripped bodies must not remain searchable: rebuild the FTS index so
+	// tokenized text of removed content leaves the disk.
+	if o.BodiesOnly && s.fts {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO requests_fts(requests_fts) VALUES('rebuild')`); err != nil {
+			return n, err
+		}
+	}
+	if o.Vacuum {
+		if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version == 2 {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE requests ADD COLUMN req_headers TEXT NOT NULL DEFAULT '{}'`); err != nil {
+			return fmt.Errorf("migrate v2→v3: %w", err)
+		}
+		_, err := s.db.ExecContext(ctx, "PRAGMA user_version = 3")
+		return err
+	}
+	if version >= 3 {
+		return nil
+	}
+	// Detect a v1 database: requests table exists with TEXT started_at.
+	var hasV1 bool
+	var ddl string
+	err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='requests'`).Scan(&ddl)
+	if err == nil && strings.Contains(ddl, "started_at TEXT") {
+		hasV1 = true
+	}
+	// The whole migration is one transaction: an interruption rolls back to
+	// the untouched v1 state instead of stranding rows in a renamed table.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	// After Commit, Rollback returns sql.ErrTxDone and does nothing.
+	defer func() { _ = tx.Rollback() }()
+	if hasV1 {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE requests RENAME TO requests_v1"); err != nil {
+			return fmt.Errorf("migrate v1→v2: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, schemaV2); err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+	if hasV1 {
+		if err := copyV1(ctx, tx); err != nil {
+			return fmt.Errorf("migrate v1 rows: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "DROP TABLE requests_v1"); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // enrichSession fills models, tool counts and cache-bust detection from the
 // session's individual rows.
-func (s *Store) enrichSession(row *SessionRow) error {
-	rows, err := s.db.Query(`SELECT id, model, tool_names, cache_read_tokens,
+func (s *Store) enrichSession(ctx context.Context, row *SessionRow) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, model, tool_names, cache_read_tokens,
 		input_tokens FROM requests WHERE session = ? ORDER BY id LIMIT 2000`,
 		row.Session)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 	models := map[string]bool{}
 	tools := map[string]int64{}
 	var prevCacheRead int64
@@ -560,7 +638,9 @@ func (s *Store) enrichSession(row *SessionRow) error {
 			models[model] = true
 		}
 		var names []string
-		json.Unmarshal([]byte(toolNames), &names)
+		if err := json.Unmarshal([]byte(toolNames), &names); err != nil {
+			return fmt.Errorf("request %d: tool_names: %w", id, err)
+		}
 		for _, n := range names {
 			tools[n]++
 		}
@@ -578,36 +658,4 @@ func (s *Store) enrichSession(row *SessionRow) error {
 		row.ToolCounts = tools
 	}
 	return rows.Err()
-}
-
-// Prune deletes records older than cutoff. When bodiesOnly is set, bodies are
-// nulled instead of rows deleted. vacuum reclaims disk space afterwards — it
-// blocks the database, so callers on the startup path should pass false.
-// Returns affected row count.
-func (s *Store) Prune(cutoff time.Time, bodiesOnly, vacuum bool) (int64, error) {
-	var res sql.Result
-	var err error
-	if bodiesOnly {
-		res, err = s.db.Exec(`UPDATE requests SET request_body = NULL,
-			response_body = NULL WHERE started_at_ms < ?`, cutoff.UnixMilli())
-	} else {
-		res, err = s.db.Exec(`DELETE FROM requests WHERE started_at_ms < ?`, cutoff.UnixMilli())
-	}
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	// Stripped bodies must not remain searchable: rebuild the FTS index so
-	// tokenized text of removed content leaves the disk.
-	if bodiesOnly && s.fts {
-		if _, err := s.db.Exec(`INSERT INTO requests_fts(requests_fts) VALUES('rebuild')`); err != nil {
-			return n, err
-		}
-	}
-	if vacuum {
-		if _, err := s.db.Exec("VACUUM"); err != nil {
-			return n, err
-		}
-	}
-	return n, nil
 }

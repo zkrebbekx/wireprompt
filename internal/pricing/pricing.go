@@ -4,12 +4,13 @@
 package pricing
 
 import (
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -59,7 +60,7 @@ func Load() (*Table, error) {
 	}
 	if home, herr := os.UserHomeDir(); herr == nil {
 		p := filepath.Join(home, ".config", "wireprompt", "pricing.json")
-		if data, rerr := os.ReadFile(p); rerr == nil {
+		if data, rerr := os.ReadFile(filepath.Clean(p)); rerr == nil {
 			override, perr := parse(data)
 			if perr != nil {
 				return nil, fmt.Errorf("override pricing table %s: %w", p, perr)
@@ -76,30 +77,15 @@ func parse(data []byte) (*Table, error) {
 		return nil, err
 	}
 	t := &Table{Updated: f.Updated, Models: f.Models}
-	// Longest prefix first so the first match found is the most specific.
-	sort.SliceStable(t.Models, func(i, j int) bool {
-		return len(t.Models[i].Match) > len(t.Models[j].Match)
-	})
+	sortBySpecificity(t.Models)
 	return t, nil
 }
 
-func (t *Table) merge(o *Table) {
-	byMatch := make(map[string]int, len(t.Models))
-	for i, m := range t.Models {
-		byMatch[m.Match] = i
-	}
-	for _, m := range o.Models {
-		if i, ok := byMatch[m.Match]; ok {
-			t.Models[i] = m
-		} else {
-			t.Models = append(t.Models, m)
-		}
-	}
-	if o.Updated != "" {
-		t.Updated = o.Updated
-	}
-	sort.SliceStable(t.Models, func(i, j int) bool {
-		return len(t.Models[i].Match) > len(t.Models[j].Match)
+// sortBySpecificity puts the longest prefix first, so the first match found
+// is the most specific.
+func sortBySpecificity(models []ModelPrice) {
+	slices.SortStableFunc(models, func(a, b ModelPrice) int {
+		return cmp.Compare(len(b.Match), len(a.Match))
 	})
 }
 
@@ -151,4 +137,22 @@ func (t *Table) Saved(model string, cacheRead int64) float64 {
 		return 0
 	}
 	return saved
+}
+
+func (t *Table) merge(o *Table) {
+	byMatch := make(map[string]int, len(t.Models))
+	for i, m := range t.Models {
+		byMatch[m.Match] = i
+	}
+	for _, m := range o.Models {
+		if i, ok := byMatch[m.Match]; ok {
+			t.Models[i] = m
+		} else {
+			t.Models = append(t.Models, m)
+		}
+	}
+	if o.Updated != "" {
+		t.Updated = o.Updated
+	}
+	sortBySpecificity(t.Models)
 }

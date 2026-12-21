@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/zkrebbekx/wireprompt/actions/workflows/ci.yml/badge.svg)](https://github.com/zkrebbekx/wireprompt/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/zkrebbekx/wireprompt)](https://github.com/zkrebbekx/wireprompt/releases)
-[![go](https://img.shields.io/badge/go-1.23+-00ADD8?logo=go)](go.mod)
+[![go](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go)](go.mod)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **See every prompt, token and dollar your AI tools spend — live, locally, zero integration.**
