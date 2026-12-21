@@ -15,7 +15,10 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # Release binaries are built with the newest Go, not the go.mod
+          # floor, so they carry the newest standard-library fixes.
+          go-version: "1.27"
+          check-latest: true
       - uses: goreleaser/goreleaser-action@v6
         with:
           args: release --clean

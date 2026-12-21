@@ -3,8 +3,12 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +25,17 @@ import (
 	"github.com/zkrebbekx/wireprompt/internal/pricing"
 	"github.com/zkrebbekx/wireprompt/internal/runner"
 	"github.com/zkrebbekx/wireprompt/internal/store"
+)
+
+// Errors of the command line.
+var (
+	errUpstreamFlag  = errors.New("expected name=url")
+	errNoToken       = errors.New("the API exposes your prompt history; set -token or bind 127.0.0.1")
+	errNoCommand     = errors.New("run: no command given; usage: wireprompt run -- <command> [args...]")
+	errNoQuery       = errors.New("search: no query given")
+	errNoOlderThan   = errors.New("prune: -older-than is required (e.g. -older-than 720h)")
+	errNoSession     = errors.New("export: -session is required (see wireprompt stats -by session)")
+	errUnknownFormat = errors.New("unknown format")
 )
 
 // version is stamped by goreleaser via -ldflags "-X main.version=...".
@@ -51,17 +66,18 @@ Config file: ~/.config/wireprompt/config.json (flags override).
 `
 
 func main() {
+	ctx := context.Background()
 	if len(os.Args) < 2 {
 		// Bare `wireprompt` = the first-run path: start serving and open
 		// the UI so install-to-aha is one word.
-		openUISoon()
-		if err := cmdServe(nil); err != nil {
+		openUISoon(ctx)
+		if err := cmdServe(ctx, nil); err != nil {
 			fmt.Fprintln(os.Stderr, "wireprompt:", err)
 			os.Exit(1)
 		}
 		return
 	}
-	code, err := dispatch(os.Args[1], os.Args[2:])
+	code, err := dispatch(ctx, os.Args[1], os.Args[2:])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wireprompt:", err)
 		os.Exit(1)
@@ -70,41 +86,42 @@ func main() {
 }
 
 // openUISoon opens the web UI in the default browser once the server is up.
-func openUISoon() {
+func openUISoon(ctx context.Context) {
 	go func() {
 		time.Sleep(700 * time.Millisecond)
 		url := "http://127.0.0.1:9091/"
 		var cmd *exec.Cmd
 		switch goruntime.GOOS {
 		case "darwin":
-			cmd = exec.Command("open", url)
+			cmd = exec.CommandContext(ctx, "open", url)
 		case "windows":
-			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+			cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", url)
 		default:
-			cmd = exec.Command("xdg-open", url)
+			cmd = exec.CommandContext(ctx, "xdg-open", url)
 		}
-		cmd.Run() // best effort
+		// Best effort: with no browser, the user opens the printed URL.
+		_ = cmd.Run()
 	}()
 }
 
-func dispatch(cmd string, args []string) (int, error) {
+func dispatch(ctx context.Context, cmd string, args []string) (int, error) {
 	switch cmd {
 	case "serve":
-		return 0, cmdServe(args)
+		return 0, cmdServe(ctx, args)
 	case "run":
-		return cmdRun(args)
+		return cmdRun(ctx, args)
 	case "stats":
-		return 0, cmdStats(args)
+		return 0, cmdStats(ctx, args)
 	case "search":
-		return 0, cmdSearch(args)
+		return 0, cmdSearch(ctx, args)
 	case "prune":
-		return 0, cmdPrune(args)
+		return 0, cmdPrune(ctx, args)
 	case "env":
 		return 0, cmdEnv(args)
 	case "demo":
-		return 0, cmdDemo(args)
+		return 0, cmdDemo(ctx, args)
 	case "export":
-		return 0, cmdExport(args)
+		return 0, cmdExport(ctx, args)
 	case "version":
 		fmt.Println("wireprompt", version)
 		return 0, nil
@@ -122,42 +139,48 @@ func (u upstreamFlags) String() string { return "" }
 func (u upstreamFlags) Set(v string) error {
 	name, url, ok := strings.Cut(v, "=")
 	if !ok {
-		return fmt.Errorf("expected name=url, got %q", v)
+		return fmt.Errorf("%w, got %q", errUpstreamFlag, v)
 	}
 	u[name] = url
 	return nil
 }
 
+// overrides are the flag values that override the config file. An empty
+// value keeps the file's value.
+type overrides struct {
+	addr, db, token string
+	noBodies        bool
+	extra           map[string]string
+}
+
 // resolve merges config-file values with flag values (flags win).
-func resolve(cfg *config.Config, addr, db, token string, noBodies bool, extra map[string]string) *config.Config {
+func resolve(cfg *config.Config, o overrides) *config.Config {
 	out := *cfg
-	if addr != "" {
-		out.Addr = addr
+	if o.addr != "" {
+		out.Addr = o.addr
 	}
 	if out.Addr == "" {
 		out.Addr = "127.0.0.1:9091"
 	}
-	if db != "" {
-		out.DB = db
+	if o.db != "" {
+		out.DB = o.db
 	}
-	if token != "" {
-		out.Token = token
+	if o.token != "" {
+		out.Token = o.token
 	}
-	if noBodies {
+	if o.noBodies {
 		out.NoBodies = true
 	}
-	if len(extra) > 0 {
+	if len(o.extra) > 0 {
 		if out.Upstreams == nil {
 			out.Upstreams = map[string]string{}
 		}
-		for k, v := range extra {
-			out.Upstreams[k] = v
-		}
+		maps.Copy(out.Upstreams, o.extra)
 	}
 	return &out
 }
 
-func newServer(cfg *config.Config) (http.Handler, *store.Store, error) {
+func newServer(ctx context.Context, cfg *config.Config) (http.Handler, *store.Store, error) {
 	dbPath := cfg.DB
 	if dbPath == "" {
 		var err error
@@ -166,29 +189,31 @@ func newServer(cfg *config.Config) (http.Handler, *store.Store, error) {
 			return nil, nil, err
 		}
 	}
-	st, err := store.Open(dbPath)
+	st, err := store.Open(ctx, dbPath)
 	if err != nil {
 		return nil, nil, err
 	}
 	if cfg.RetentionDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -cfg.RetentionDays)
 		// No VACUUM on the startup path — it blocks the database.
-		if _, err := st.Prune(cutoff, false, false); err != nil {
-			fmt.Fprintf(os.Stderr, "wireprompt: retention prune failed: %v\n", err)
+		if _, perr := st.Prune(ctx, cutoff, store.PruneOptions{}); perr != nil {
+			fmt.Fprintf(os.Stderr, "wireprompt: retention prune failed: %v\n", perr)
 		}
 	}
 	table, err := pricing.Load()
 	if err != nil {
-		st.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, st.Close())
 	}
 	routes, err := capture.DefaultRoutes(cfg.Upstreams)
 	if err != nil {
-		st.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, st.Close())
 	}
 	feed := api.NewFeed()
-	proxy := capture.New(st, table, cfg, routes, feed.Publish)
+	proxy := capture.New(st, table, cfg, routes, capture.Options{
+		Notify:       feed.Publish,
+		OnStoreError: func(err error) { log.Printf("wireprompt: store insert failed: %v", err) },
+		LookupKey:    os.Getenv,
+	})
 
 	mux := http.NewServeMux()
 	api.New(st, feed, proxy, table).Register(mux)
@@ -208,35 +233,45 @@ func isLoopbackAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func listen(cfg *config.Config) (net.Listener, http.Handler, *store.Store, error) {
-	if !isLoopbackAddr(cfg.Addr) && cfg.Token == "" {
-		return nil, nil, nil, fmt.Errorf(
-			"refusing to bind %s without a token — the API exposes your prompt history; set -token or bind 127.0.0.1", cfg.Addr)
-	}
-	handler, st, err := newServer(cfg)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	ln, err := net.Listen("tcp", cfg.Addr)
-	if err != nil {
-		st.Close()
-		return nil, nil, nil, err
-	}
-	return ln, handler, st, nil
+// listening is a bound listener with the handler and store that serve it.
+type listening struct {
+	ln      net.Listener
+	handler http.Handler
+	st      *store.Store
 }
 
-func serveOn(ln net.Listener, handler http.Handler) *http.Server {
+func listen(ctx context.Context, cfg *config.Config) (listening, error) {
+	if !isLoopbackAddr(cfg.Addr) && cfg.Token == "" {
+		return listening{}, fmt.Errorf("refusing to bind %s without a token — %w", cfg.Addr, errNoToken)
+	}
+	handler, st, err := newServer(ctx, cfg)
+	if err != nil {
+		return listening{}, err
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", cfg.Addr)
+	if err != nil {
+		return listening{}, errors.Join(err, st.Close())
+	}
+	return listening{ln: ln, handler: handler, st: st}, nil
+}
+
+// serveInBackground serves l until the process exits.
+func serveInBackground(l listening) {
 	srv := &http.Server{
-		Handler:           handler,
+		Handler:           l.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: SSE streams are long-lived by design.
 	}
-	go srv.Serve(ln)
-	return srv
+	go func() {
+		if err := srv.Serve(l.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintln(os.Stderr, "wireprompt: proxy stopped:", err)
+		}
+	}()
 }
 
-func cmdServe(args []string) error {
+func cmdServe(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "", "listen address (default 127.0.0.1:9091)")
 	dbPath := fs.String("db", "", "database path (default ~/.wireprompt/wireprompt.db)")
@@ -244,18 +279,21 @@ func cmdServe(args []string) error {
 	noBodies := fs.Bool("no-bodies", false, "never store request/response bodies")
 	extra := upstreamFlags{}
 	fs.Var(extra, "upstream", "extra openai-compatible upstream as name=url (repeatable)")
-	fs.Parse(args)
+	err = fs.Parse(args)
+	if err != nil {
+		return err
+	}
 
 	fileCfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	cfg := resolve(fileCfg, *addr, *dbPath, *token, *noBodies, extra)
-	ln, handler, st, err := listen(cfg)
+	cfg := resolve(fileCfg, overrides{addr: *addr, db: *dbPath, token: *token, noBodies: *noBodies, extra: extra})
+	l, err := listen(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	defer func() { err = errors.Join(err, l.st.Close()) }()
 
 	base := "http://" + displayAddr(cfg.Addr)
 	fmt.Printf("wireprompt %s listening on %s\n", version, cfg.Addr)
@@ -263,8 +301,8 @@ func cmdServe(args []string) error {
 	fmt.Printf("  anthropic: %s/anthropic\n", base)
 	fmt.Printf("  openai:    %s/openai/v1\n", base)
 	fmt.Printf("  gemini:    %s/gemini\n", base)
-	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	return srv.Serve(ln)
+	srv := &http.Server{Handler: l.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	return srv.Serve(l.ln)
 }
 
 // displayAddr turns a bind address into something clickable.
@@ -279,19 +317,22 @@ func displayAddr(addr string) string {
 	return net.JoinHostPort(host, port)
 }
 
-func cmdRun(args []string) (int, error) {
+func cmdRun(ctx context.Context, args []string) (code int, err error) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	addr := fs.String("addr", "", "proxy address (default 127.0.0.1:9091)")
 	session := fs.String("session", "", "session name (default: command name + timestamp)")
 	dbPath := fs.String("db", "", "database path (default ~/.wireprompt/wireprompt.db)")
-	fs.Parse(args)
+	err = fs.Parse(args)
+	if err != nil {
+		return 1, err
+	}
 
 	rest := fs.Args()
 	if len(rest) > 0 && rest[0] == "--" {
 		rest = rest[1:]
 	}
 	if len(rest) == 0 {
-		return 1, fmt.Errorf("run: no command given; usage: wireprompt run -- <command> [args...]")
+		return 1, errNoCommand
 	}
 	if *session == "" {
 		*session = runner.DefaultSession(rest[0])
@@ -301,29 +342,29 @@ func cmdRun(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	cfg := resolve(fileCfg, *addr, *dbPath, "", false, nil)
+	cfg := resolve(fileCfg, overrides{addr: *addr, db: *dbPath})
 
 	// Reuse a running server if one is up; otherwise start one in-process.
 	// The listen itself is the race-free claim on the port: if another run
 	// grabbed it between the health check and here, fall back to using it.
-	if !healthy(cfg.Addr, cfg.Token) {
-		ln, handler, st, err := listen(cfg)
-		if err == nil {
-			defer st.Close()
-			serveOn(ln, handler)
+	if !healthy(ctx, cfg.Addr, cfg.Token) {
+		l, lerr := listen(ctx, cfg)
+		if lerr == nil {
+			defer func() { err = errors.Join(err, l.st.Close()) }()
+			serveInBackground(l)
 			fmt.Fprintf(os.Stderr, "wireprompt: started proxy on %s (ui: http://%s/)\n", cfg.Addr, displayAddr(cfg.Addr))
-		} else if !healthy(cfg.Addr, cfg.Token) {
-			return 1, err
+		} else if !healthy(ctx, cfg.Addr, cfg.Token) {
+			return 1, lerr
 		}
 	}
 
 	fmt.Fprintf(os.Stderr, "wireprompt: session %q → http://%s/\n", *session, displayAddr(cfg.Addr))
-	return runner.Run(cfg.Addr, *session, rest[0], rest[1:])
+	return runner.Run(ctx, cfg.Addr, *session, rest[0], rest[1:])
 }
 
-func healthy(addr, token string) bool {
+func healthy(ctx context.Context, addr, token string) bool {
 	c := http.Client{Timeout: 500 * time.Millisecond}
-	req, err := http.NewRequest("GET", "http://"+addr+"/api/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/health", http.NoBody)
 	if err != nil {
 		return false
 	}
@@ -334,11 +375,12 @@ func healthy(addr, token string) bool {
 	if err != nil {
 		return false
 	}
-	resp.Body.Close()
+	// The answer is the status; a Close error does not change it.
+	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
 }
 
-func openStore(dbPath string) (*store.Store, error) {
+func openStore(ctx context.Context, dbPath string) (*store.Store, error) {
 	if dbPath == "" {
 		var err error
 		dbPath, err = store.DefaultPath()
@@ -346,27 +388,30 @@ func openStore(dbPath string) (*store.Store, error) {
 			return nil, err
 		}
 	}
-	return store.Open(dbPath)
+	return store.Open(ctx, dbPath)
 }
 
-func cmdStats(args []string) error {
+func cmdStats(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
 	dbPath := fs.String("db", "", "database path")
 	by := fs.String("by", "model", "group by: model, session or day")
 	since := fs.Duration("since", 0, "only include requests newer than this (e.g. 24h; 0 = all)")
-	fs.Parse(args)
-
-	st, err := openStore(*dbPath)
+	err = fs.Parse(args)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+
+	st, err := openStore(ctx, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, st.Close()) }()
 
 	var sinceT time.Time
 	if *since > 0 {
 		sinceT = time.Now().Add(-*since)
 	}
-	rows, err := st.Stats(*by, sinceT)
+	rows, err := st.Stats(ctx, *by, sinceT)
 	if err != nil {
 		return err
 	}
@@ -400,21 +445,24 @@ func cmdStats(args []string) error {
 	return nil
 }
 
-func cmdSearch(args []string) error {
+func cmdSearch(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	dbPath := fs.String("db", "", "database path")
 	limit := fs.Int("limit", 25, "max results")
-	fs.Parse(args)
-	query := strings.Join(fs.Args(), " ")
-	if query == "" {
-		return fmt.Errorf("search: no query given")
-	}
-	st, err := openStore(*dbPath)
+	err = fs.Parse(args)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	recs, err := st.List(store.ListOptions{Query: query, Limit: *limit})
+	query := strings.Join(fs.Args(), " ")
+	if query == "" {
+		return errNoQuery
+	}
+	st, err := openStore(ctx, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, st.Close()) }()
+	recs, err := st.List(ctx, store.ListOptions{Query: query, Limit: *limit})
 	if err != nil {
 		return err
 	}
@@ -422,7 +470,8 @@ func cmdSearch(args []string) error {
 		fmt.Println("no matches")
 		return nil
 	}
-	for _, r := range recs {
+	for i := range recs {
+		r := &recs[i]
 		fmt.Printf("#%-6d %s  %-14s %-30s %3d  %s\n", r.ID,
 			r.StartedAt.Local().Format("2006-01-02 15:04:05"), r.Session, r.Model,
 			r.Status, usd(r.CostUSD))
@@ -430,21 +479,24 @@ func cmdSearch(args []string) error {
 	return nil
 }
 
-func cmdPrune(args []string) error {
+func cmdPrune(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("prune", flag.ExitOnError)
 	dbPath := fs.String("db", "", "database path")
 	olderThan := fs.Duration("older-than", 0, "delete records older than this (required, e.g. 720h)")
 	bodiesOnly := fs.Bool("bodies-only", false, "keep records but strip stored bodies")
-	fs.Parse(args)
-	if *olderThan <= 0 {
-		return fmt.Errorf("prune: -older-than is required (e.g. -older-than 720h)")
-	}
-	st, err := openStore(*dbPath)
+	err = fs.Parse(args)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	n, err := st.Prune(time.Now().Add(-*olderThan), *bodiesOnly, true)
+	if *olderThan <= 0 {
+		return errNoOlderThan
+	}
+	st, err := openStore(ctx, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, st.Close()) }()
+	n, err := st.Prune(ctx, time.Now().Add(-*olderThan), store.PruneOptions{BodiesOnly: *bodiesOnly, Vacuum: true})
 	if err != nil {
 		return err
 	}
@@ -460,51 +512,59 @@ func cmdEnv(args []string) error {
 	fs := flag.NewFlagSet("env", flag.ExitOnError)
 	addr := fs.String("addr", "", "proxy address (default from config, then 127.0.0.1:9091)")
 	session := fs.String("session", "default", "session name")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	fileCfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	cfg := resolve(fileCfg, *addr, "", "", false, nil)
+	cfg := resolve(fileCfg, overrides{addr: *addr})
 	for _, kv := range runner.Env(cfg.Addr, *session) {
 		fmt.Println("export " + kv)
 	}
 	return nil
 }
 
-func cmdExport(args []string) error {
+func cmdExport(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	dbPath := fs.String("db", "", "database path")
 	session := fs.String("session", "", "session to export (required)")
 	format := fs.String("format", "markdown", "output format: markdown or jsonl")
-	fs.Parse(args)
-	if *session == "" {
-		return fmt.Errorf("export: -session is required (see wireprompt stats -by session)")
-	}
-	st, err := openStore(*dbPath)
+	err = fs.Parse(args)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	if *session == "" {
+		return errNoSession
+	}
+	st, err := openStore(ctx, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, st.Close()) }()
 	switch *format {
 	case "jsonl":
-		return export.JSONL(os.Stdout, st, *session)
+		return export.JSONL(ctx, os.Stdout, st, *session)
 	case "markdown", "md":
-		return export.Markdown(os.Stdout, st, *session)
+		return export.Markdown(ctx, os.Stdout, st, *session)
 	}
-	return fmt.Errorf("export: unknown format %q (markdown or jsonl)", *format)
+	return fmt.Errorf("export: %w %q (markdown or jsonl)", errUnknownFormat, *format)
 }
 
-func cmdDemo(args []string) error {
+func cmdDemo(ctx context.Context, args []string) (err error) {
 	fs := flag.NewFlagSet("demo", flag.ExitOnError)
 	dbPath := fs.String("db", "", "database path")
-	fs.Parse(args)
-	st, err := openStore(*dbPath)
+	err = fs.Parse(args)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	n, err := demo.Seed(st)
+	st, err := openStore(ctx, *dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, st.Close()) }()
+	n, err := demo.Seed(ctx, st)
 	if err != nil {
 		return err
 	}

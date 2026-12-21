@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -8,13 +9,17 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 )
 
-func openTestStore(t *testing.T) *Store {
+func openTestStore(ctx context.Context, t *testing.T) *Store {
 	t.Helper()
-	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return st
 }
 
@@ -29,19 +34,21 @@ func sample(session, model string, cost float64) *Record {
 }
 
 func TestInsertAndGet(t *testing.T) {
+	ctx := t.Context()
+
 	Convey("Given an open store", t, func() {
-		st := openTestStore(t)
+		st := openTestStore(ctx, t)
 
 		Convey("When a record is inserted", func() {
 			r := sample("sess-a", "claude-opus-4-8", 0.0123)
-			So(st.Insert(r), ShouldBeNil)
+			So(st.Insert(ctx, r), ShouldBeNil)
 
 			Convey("Then it gets an id", func() {
 				So(r.ID, ShouldBeGreaterThan, 0)
 			})
 
 			Convey("Then Get returns it with bodies intact", func() {
-				got, err := st.Get(r.ID)
+				got, err := st.Get(ctx, r.ID)
 				So(err, ShouldBeNil)
 				So(got.Session, ShouldEqual, "sess-a")
 				So(got.Model, ShouldEqual, "claude-opus-4-8")
@@ -55,14 +62,16 @@ func TestInsertAndGet(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
+	ctx := t.Context()
+
 	Convey("Given a store with records from two sessions", t, func() {
-		st := openTestStore(t)
-		So(st.Insert(sample("sess-a", "claude-opus-4-8", 0.01)), ShouldBeNil)
-		So(st.Insert(sample("sess-b", "gpt-4o", 0.02)), ShouldBeNil)
-		So(st.Insert(sample("sess-a", "claude-haiku-4-5", 0.03)), ShouldBeNil)
+		st := openTestStore(ctx, t)
+		So(st.Insert(ctx, sample("sess-a", "claude-opus-4-8", 0.01)), ShouldBeNil)
+		So(st.Insert(ctx, sample("sess-b", "gpt-4o", 0.02)), ShouldBeNil)
+		So(st.Insert(ctx, sample("sess-a", "claude-haiku-4-5", 0.03)), ShouldBeNil)
 
 		Convey("When listing everything", func() {
-			recs, err := st.List(ListOptions{})
+			recs, err := st.List(ctx, ListOptions{})
 			So(err, ShouldBeNil)
 
 			Convey("Then all records return newest-first without bodies", func() {
@@ -73,7 +82,7 @@ func TestList(t *testing.T) {
 		})
 
 		Convey("When filtering by session", func() {
-			recs, err := st.List(ListOptions{Session: "sess-a"})
+			recs, err := st.List(ctx, ListOptions{Session: "sess-a"})
 			So(err, ShouldBeNil)
 
 			Convey("Then only that session's records return", func() {
@@ -82,7 +91,7 @@ func TestList(t *testing.T) {
 		})
 
 		Convey("When filtering by model prefix", func() {
-			recs, err := st.List(ListOptions{Model: "claude"})
+			recs, err := st.List(ctx, ListOptions{Model: "claude"})
 			So(err, ShouldBeNil)
 
 			Convey("Then only matching models return", func() {
@@ -93,28 +102,30 @@ func TestList(t *testing.T) {
 }
 
 func TestPruneBodiesOnlyScrubsSearch(t *testing.T) {
+	ctx := t.Context()
+
 	Convey("Given a stored request containing a distinctive phrase", t, func() {
-		st := openTestStore(t)
+		st := openTestStore(ctx, t)
 		r := sample("sess-a", "claude-opus-4-8", 0.01)
 		r.RequestBody = []byte(`{"messages":[{"role":"user","content":"the xylophone incident"}]}`)
-		So(st.Insert(r), ShouldBeNil)
-		recs, err := st.List(ListOptions{Query: "xylophone"})
+		So(st.Insert(ctx, r), ShouldBeNil)
+		recs, err := st.List(ctx, ListOptions{Query: "xylophone"})
 		So(err, ShouldBeNil)
 		So(len(recs), ShouldEqual, 1)
 
 		Convey("When bodies are pruned without deleting rows", func() {
-			n, err := st.Prune(time.Now().Add(time.Hour), true, false)
+			n, err := st.Prune(ctx, time.Now().Add(time.Hour), PruneOptions{BodiesOnly: true})
 			So(err, ShouldBeNil)
 			So(n, ShouldEqual, 1)
 
 			Convey("Then the phrase is no longer searchable", func() {
-				recs, err := st.List(ListOptions{Query: "xylophone"})
+				recs, err := st.List(ctx, ListOptions{Query: "xylophone"})
 				So(err, ShouldBeNil)
 				So(len(recs), ShouldEqual, 0)
 			})
 
 			Convey("Then the record itself survives without bodies", func() {
-				got, err := st.Get(r.ID)
+				got, err := st.Get(ctx, r.ID)
 				So(err, ShouldBeNil)
 				So(got.RequestBody, ShouldBeNil)
 			})
@@ -123,14 +134,16 @@ func TestPruneBodiesOnlyScrubsSearch(t *testing.T) {
 }
 
 func TestStats(t *testing.T) {
+	ctx := t.Context()
+
 	Convey("Given a store with records across models", t, func() {
-		st := openTestStore(t)
-		So(st.Insert(sample("sess-a", "claude-opus-4-8", 0.10)), ShouldBeNil)
-		So(st.Insert(sample("sess-a", "claude-opus-4-8", 0.20)), ShouldBeNil)
-		So(st.Insert(sample("sess-b", "gpt-4o", 0.05)), ShouldBeNil)
+		st := openTestStore(ctx, t)
+		So(st.Insert(ctx, sample("sess-a", "claude-opus-4-8", 0.10)), ShouldBeNil)
+		So(st.Insert(ctx, sample("sess-a", "claude-opus-4-8", 0.20)), ShouldBeNil)
+		So(st.Insert(ctx, sample("sess-b", "gpt-4o", 0.05)), ShouldBeNil)
 
 		Convey("When aggregating by model", func() {
-			rows, err := st.Stats("model", time.Time{})
+			rows, err := st.Stats(ctx, "model", time.Time{})
 			So(err, ShouldBeNil)
 
 			Convey("Then rows are grouped and ordered by cost", func() {
@@ -143,7 +156,7 @@ func TestStats(t *testing.T) {
 		})
 
 		Convey("When aggregating by session since the future", func() {
-			rows, err := st.Stats("session", time.Now().Add(time.Hour))
+			rows, err := st.Stats(ctx, "session", time.Now().Add(time.Hour))
 			So(err, ShouldBeNil)
 
 			Convey("Then nothing matches", func() {

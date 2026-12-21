@@ -33,6 +33,15 @@ type Config struct {
 	redactRe []*regexp.Regexp
 }
 
+// homeDir returns the user's home directory, or "" when there is none.
+func homeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
+}
+
 // Path returns the config file location.
 func Path() (string, error) {
 	home, err := os.UserHomeDir()
@@ -42,13 +51,15 @@ func Path() (string, error) {
 	return filepath.Join(home, ".config", "wireprompt", "config.json"), nil
 }
 
-// Load reads the config file; a missing file yields the zero config.
+// Load reads the config file; a missing file, or no home directory to hold
+// one, yields the zero config.
 func Load() (*Config, error) {
-	p, err := Path()
-	if err != nil {
+	home := homeDir()
+	if home == "" {
 		return &Config{}, nil
 	}
-	data, err := os.ReadFile(p)
+	p := filepath.Join(home, ".config", "wireprompt", "config.json")
+	data, err := os.ReadFile(filepath.Clean(p))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return &Config{}, nil
@@ -63,17 +74,6 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	return &c, nil
-}
-
-func (c *Config) compile() error {
-	for _, pat := range c.Redact {
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return fmt.Errorf("redact pattern %q: %w", pat, err)
-		}
-		c.redactRe = append(c.redactRe, re)
-	}
-	return nil
 }
 
 // SetRedact replaces the redaction patterns (used by tests and flags).
@@ -99,4 +99,15 @@ func (c *Config) ApplyRedaction(body []byte) []byte {
 // InjectUsageEnabled reports whether streaming usage injection is on.
 func (c *Config) InjectUsageEnabled() bool {
 	return c.InjectUsage == nil || *c.InjectUsage
+}
+
+func (c *Config) compile() error {
+	for _, pat := range c.Redact {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("redact pattern %q: %w", pat, err)
+		}
+		c.redactRe = append(c.redactRe, re)
+	}
+	return nil
 }

@@ -42,7 +42,7 @@ const openAISSE = `data: {"id":"chatcmpl-1","model":"gpt-4o-mini","choices":[{"d
 func TestAnthropicParsing(t *testing.T) {
 	Convey("Given a non-streaming Anthropic response body", t, func() {
 		Convey("When it is parsed", func() {
-			u := Parse(FormatAnthropic, []byte(anthropicJSON), false)
+			u := Parse(FormatAnthropic, []byte(anthropicJSON), "application/json")
 
 			Convey("Then model and all token buckets are extracted", func() {
 				So(u.Model, ShouldEqual, "claude-opus-4-8")
@@ -64,7 +64,7 @@ func TestAnthropicParsing(t *testing.T) {
 
 	Convey("Given an Anthropic SSE stream", t, func() {
 		Convey("When it is reassembled", func() {
-			u := Parse(FormatAnthropic, []byte(anthropicSSE), true)
+			u := Parse(FormatAnthropic, []byte(anthropicSSE), "text/event-stream")
 
 			Convey("Then message_start supplies model, input and cache tokens", func() {
 				So(u.Model, ShouldEqual, "claude-sonnet-5")
@@ -83,7 +83,7 @@ func TestAnthropicParsing(t *testing.T) {
 func TestOpenAIParsing(t *testing.T) {
 	Convey("Given a non-streaming OpenAI response body", t, func() {
 		Convey("When it is parsed", func() {
-			u := Parse(FormatOpenAI, []byte(openAIJSON), false)
+			u := Parse(FormatOpenAI, []byte(openAIJSON), "application/json")
 
 			Convey("Then cached tokens are split out of prompt tokens", func() {
 				So(u.Model, ShouldEqual, "gpt-4o-2024-08-06")
@@ -96,7 +96,7 @@ func TestOpenAIParsing(t *testing.T) {
 
 	Convey("Given an OpenAI SSE stream with include_usage", t, func() {
 		Convey("When it is reassembled", func() {
-			u := Parse(FormatOpenAI, []byte(openAISSE), true)
+			u := Parse(FormatOpenAI, []byte(openAISSE), "text/event-stream")
 
 			Convey("Then the final usage chunk wins", func() {
 				So(u.Model, ShouldEqual, "gpt-4o-mini")
@@ -116,7 +116,7 @@ const anthropic1hSSE = `data: {"type":"message_start","message":{"model":"claude
 func TestAnthropicCacheSplitNotDoubled(t *testing.T) {
 	Convey("Given a stream where message_delta repeats the legacy cache total", t, func() {
 		Convey("When it is reassembled", func() {
-			u := Parse(FormatAnthropic, []byte(anthropic1hSSE), true)
+			u := Parse(FormatAnthropic, []byte(anthropic1hSSE), "text/event-stream")
 
 			Convey("Then the split from message_start is not double-counted", func() {
 				So(u.CacheWrite1h, ShouldEqual, 49732)
@@ -140,7 +140,7 @@ const geminiJSON = `{
 func TestGeminiParsing(t *testing.T) {
 	Convey("Given a Gemini generateContent response", t, func() {
 		Convey("When it is parsed", func() {
-			u := Parse(FormatGemini, []byte(geminiJSON), false)
+			u := Parse(FormatGemini, []byte(geminiJSON), "application/json")
 
 			Convey("Then cached content is split out and thoughts count as output", func() {
 				So(u.Model, ShouldEqual, "gemini-2.5-pro")
@@ -162,7 +162,7 @@ func TestGeminiParsing(t *testing.T) {
 		sse := "data: " + compact.String() + "\n\n"
 
 		Convey("When it is reassembled", func() {
-			u := Parse(FormatGemini, []byte(sse), true)
+			u := Parse(FormatGemini, []byte(sse), "text/event-stream")
 
 			Convey("Then usage matches the JSON parse", func() {
 				So(u.InputTokens, ShouldEqual, 200)
@@ -227,7 +227,7 @@ func TestOpenRouterCost(t *testing.T) {
 			"usage":{"prompt_tokens":100,"completion_tokens":10,"cost":0.0123}}`)
 
 		Convey("When it is parsed", func() {
-			u := Parse(FormatOpenAI, []byte(body), false)
+			u := Parse(FormatOpenAI, body, "application/json")
 
 			Convey("Then the authoritative cost is surfaced", func() {
 				So(u.ProviderCostUSD, ShouldAlmostEqual, 0.0123, 1e-9)

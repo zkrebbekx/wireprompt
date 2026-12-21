@@ -19,19 +19,20 @@ import (
 // and preferred over table-derived pricing. ToolNames lists tools the model
 // invoked in this response.
 type Usage struct {
-	Model            string
-	InputTokens      int64
-	OutputTokens     int64
-	CacheReadTokens  int64
-	CacheWrite5m     int64
-	CacheWrite1h     int64
-	ProviderCostUSD  float64
-	ToolNames        []string
+	Model           string
+	InputTokens     int64
+	OutputTokens    int64
+	CacheReadTokens int64
+	CacheWrite5m    int64
+	CacheWrite1h    int64
+	ProviderCostUSD float64
+	ToolNames       []string
 }
 
 // Format identifies the wire format of a provider.
 type Format string
 
+// The supported wire formats.
 const (
 	FormatAnthropic Format = "anthropic"
 	FormatOpenAI    Format = "openai"
@@ -54,11 +55,11 @@ func RequestModel(body []byte) string {
 // /v1beta/models/gemini-2.5-pro:streamGenerateContent.
 func GeminiModelFromPath(path string) string {
 	const marker = "/models/"
-	i := strings.Index(path, marker)
-	if i < 0 {
+	_, after, ok := strings.Cut(path, marker)
+	if !ok {
 		return ""
 	}
-	rest := path[i+len(marker):]
+	rest := after
 	if j := strings.IndexAny(rest, ":/"); j >= 0 {
 		rest = rest[:j]
 	}
@@ -78,8 +79,7 @@ func InjectStreamUsage(body []byte) []byte {
 	if err := json.Unmarshal(body, &m); err != nil {
 		return body
 	}
-	stream, _ := m["stream"].(bool)
-	if !stream {
+	if stream, ok := m["stream"].(bool); !ok || !stream {
 		return body
 	}
 	if _, has := m["stream_options"]; has {
@@ -93,9 +93,11 @@ func InjectStreamUsage(body []byte) []byte {
 	return out
 }
 
-// Parse extracts usage from a response body in the given format. sse selects
-// stream reassembly vs plain JSON parsing.
-func Parse(format Format, body []byte, sse bool) Usage {
+// Parse extracts usage from a response body in the given format. A
+// text/event-stream contentType selects stream reassembly; any other selects
+// plain JSON parsing.
+func Parse(format Format, body []byte, contentType string) Usage {
+	sse := IsSSE(contentType)
 	switch format {
 	case FormatAnthropic:
 		if sse {
@@ -158,12 +160,29 @@ type anthropicContentBlock struct {
 	Name string `json:"name"`
 }
 
+// anthropicResponse is a non-streamed Anthropic response.
+type anthropicResponse struct {
+	Model   string                  `json:"model"`
+	Usage   anthropicUsage          `json:"usage"`
+	Content []anthropicContentBlock `json:"content"`
+}
+
+// anthropicMessage is the message of a message_start event.
+type anthropicMessage struct {
+	Model string         `json:"model"`
+	Usage anthropicUsage `json:"usage"`
+}
+
+// anthropicEvent is one Anthropic stream event.
+type anthropicEvent struct {
+	Type         string                `json:"type"`
+	Message      anthropicMessage      `json:"message"`
+	Usage        anthropicUsage        `json:"usage"`
+	ContentBlock anthropicContentBlock `json:"content_block"`
+}
+
 func parseAnthropicJSON(body []byte) Usage {
-	var resp struct {
-		Model   string                  `json:"model"`
-		Usage   anthropicUsage          `json:"usage"`
-		Content []anthropicContentBlock `json:"content"`
-	}
+	var resp anthropicResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Usage{}
 	}
@@ -183,15 +202,7 @@ func parseAnthropicJSON(body []byte) Usage {
 func parseAnthropicSSE(body []byte) Usage {
 	var u Usage
 	forEachSSEData(body, func(data []byte) {
-		var ev struct {
-			Type    string `json:"type"`
-			Message struct {
-				Model string         `json:"model"`
-				Usage anthropicUsage `json:"usage"`
-			} `json:"message"`
-			Usage        anthropicUsage        `json:"usage"`
-			ContentBlock anthropicContentBlock `json:"content_block"`
-		}
+		var ev anthropicEvent
 		if err := json.Unmarshal(data, &ev); err != nil {
 			return
 		}
@@ -212,17 +223,18 @@ func parseAnthropicSSE(body []byte) Usage {
 
 // --- OpenAI (and compatible: OpenRouter, Ollama, vLLM) ---
 
+// openAITokenDetails breaks down a token count.
+type openAITokenDetails struct {
+	CachedTokens int64 `json:"cached_tokens"`
+}
+
 type openAIUsage struct {
-	PromptTokens        int64 `json:"prompt_tokens"`
-	CompletionTokens    int64 `json:"completion_tokens"`
-	InputTokens         int64 `json:"input_tokens"`  // responses API
-	OutputTokens        int64 `json:"output_tokens"` // responses API
-	PromptTokensDetails struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	InputTokensDetails struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"input_tokens_details"`
+	PromptTokens        int64              `json:"prompt_tokens"`
+	CompletionTokens    int64              `json:"completion_tokens"`
+	InputTokens         int64              `json:"input_tokens"`  // responses API
+	OutputTokens        int64              `json:"output_tokens"` // responses API
+	PromptTokensDetails openAITokenDetails `json:"prompt_tokens_details"`
+	InputTokensDetails  openAITokenDetails `json:"input_tokens_details"`
 	// OpenRouter reports authoritative cost in credits (USD) when usage
 	// accounting is requested.
 	Cost float64 `json:"cost"`
@@ -255,27 +267,101 @@ func (o openAIUsage) normalize(model string) Usage {
 	}
 }
 
+// openAIFunction names the function of a tool call.
+type openAIFunction struct {
+	Name string `json:"name"`
+}
+
 type openAIToolCall struct {
-	Function struct {
-		Name string `json:"name"`
-	} `json:"function"`
+	Function openAIFunction `json:"function"`
+}
+
+// openAIToolCalls holds the tool calls of a message or of a stream delta.
+type openAIToolCalls struct {
+	ToolCalls []openAIToolCall `json:"tool_calls"`
+}
+
+// openAIChoice is one choice of a chat completion.
+type openAIChoice struct {
+	Message openAIToolCalls `json:"message"`
+}
+
+// openAIOutputItem is one output item of the responses API.
+type openAIOutputItem struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+// openAIResponse is a non-streamed chat completion or responses-API answer.
+type openAIResponse struct {
+	Model   string         `json:"model"`
+	Usage   openAIUsage    `json:"usage"`
+	Choices []openAIChoice `json:"choices"`
+	// responses API
+	Output []openAIOutputItem `json:"output"`
+}
+
+// openAIChunkChoice is one choice of a stream chunk.
+type openAIChunkChoice struct {
+	Delta openAIToolCalls `json:"delta"`
+}
+
+// openAICompleted is the response nested in a responses-API stream event.
+type openAICompleted struct {
+	Model string      `json:"model"`
+	Usage openAIUsage `json:"usage"`
+}
+
+// openAIChunk is one chat-completion chunk or responses-API stream event.
+type openAIChunk struct {
+	Model   string              `json:"model"`
+	Usage   *openAIUsage        `json:"usage"`
+	Choices []openAIChunkChoice `json:"choices"`
+	// responses API stream: completed event nests the response
+	Type     string            `json:"type"`
+	Response *openAICompleted  `json:"response"`
+	Item     *openAIOutputItem `json:"item"`
+}
+
+// final reports whether c is a responses-API event that ends the stream.
+func (c *openAIChunk) final() bool {
+	return c.Response != nil && (c.Type == "response.completed" ||
+		c.Type == "response.incomplete" || c.Type == "response.failed")
+}
+
+// apply folds one stream chunk into u.
+func (c *openAIChunk) apply(u *Usage, seenTools map[string]bool) {
+	if c.final() {
+		tools := u.ToolNames
+		*u = c.Response.Usage.normalize(c.Response.Model)
+		u.ToolNames = tools
+		return
+	}
+	if c.Item != nil && c.Type == "response.output_item.added" &&
+		c.Item.Type == "function_call" && c.Item.Name != "" && !seenTools[c.Item.Name] {
+		u.ToolNames = append(u.ToolNames, c.Item.Name)
+	}
+	if c.Model != "" {
+		u.Model = c.Model
+	}
+	for _, ch := range c.Choices {
+		for _, tc := range ch.Delta.ToolCalls {
+			if tc.Function.Name != "" {
+				u.ToolNames = append(u.ToolNames, tc.Function.Name)
+			}
+		}
+	}
+	if c.Usage != nil {
+		n := c.Usage.normalize(u.Model)
+		u.InputTokens = n.InputTokens
+		u.OutputTokens = n.OutputTokens
+		u.CacheReadTokens = n.CacheReadTokens
+		u.ProviderCostUSD = n.ProviderCostUSD
+	}
 }
 
 func parseOpenAIJSON(body []byte) Usage {
-	var resp struct {
-		Model   string      `json:"model"`
-		Usage   openAIUsage `json:"usage"`
-		Choices []struct {
-			Message struct {
-				ToolCalls []openAIToolCall `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		// responses API
-		Output []struct {
-			Type string `json:"type"`
-			Name string `json:"name"`
-		} `json:"output"`
-	}
+	var resp openAIResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Usage{}
 	}
@@ -305,56 +391,11 @@ func parseOpenAISSE(body []byte) Usage {
 		if bytes.Equal(data, []byte("[DONE]")) {
 			return
 		}
-		var chunk struct {
-			Model   string       `json:"model"`
-			Usage   *openAIUsage `json:"usage"`
-			Choices []struct {
-				Delta struct {
-					ToolCalls []openAIToolCall `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-			// responses API stream: completed event nests the response
-			Type     string `json:"type"`
-			Response *struct {
-				Model string      `json:"model"`
-				Usage openAIUsage `json:"usage"`
-			} `json:"response"`
-			Item *struct {
-				Type string `json:"type"`
-				Name string `json:"name"`
-			} `json:"item"`
-		}
+		var chunk openAIChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
 			return
 		}
-		if chunk.Response != nil && (chunk.Type == "response.completed" ||
-			chunk.Type == "response.incomplete" || chunk.Type == "response.failed") {
-			tools := u.ToolNames
-			u = chunk.Response.Usage.normalize(chunk.Response.Model)
-			u.ToolNames = tools
-			return
-		}
-		if chunk.Item != nil && chunk.Type == "response.output_item.added" &&
-			chunk.Item.Type == "function_call" && chunk.Item.Name != "" && !seenTools[chunk.Item.Name] {
-			u.ToolNames = append(u.ToolNames, chunk.Item.Name)
-		}
-		if chunk.Model != "" {
-			u.Model = chunk.Model
-		}
-		for _, c := range chunk.Choices {
-			for _, tc := range c.Delta.ToolCalls {
-				if tc.Function.Name != "" {
-					u.ToolNames = append(u.ToolNames, tc.Function.Name)
-				}
-			}
-		}
-		if chunk.Usage != nil {
-			n := chunk.Usage.normalize(u.Model)
-			u.InputTokens = n.InputTokens
-			u.OutputTokens = n.OutputTokens
-			u.CacheReadTokens = n.CacheReadTokens
-			u.ProviderCostUSD = n.ProviderCostUSD
-		}
+		chunk.apply(&u, seenTools)
 	})
 	return u
 }
@@ -370,10 +411,7 @@ type geminiUsage struct {
 
 func (g geminiUsage) apply(u *Usage) {
 	if g.PromptTokenCount > 0 {
-		in := g.PromptTokenCount - g.CachedContentTokenCount
-		if in < 0 {
-			in = 0
-		}
+		in := max(g.PromptTokenCount-g.CachedContentTokenCount, 0)
 		u.InputTokens = in
 		u.CacheReadTokens = g.CachedContentTokenCount
 	}
@@ -382,18 +420,30 @@ func (g geminiUsage) apply(u *Usage) {
 	}
 }
 
+// geminiFunctionCall names the function of a Gemini tool call.
+type geminiFunctionCall struct {
+	Name string `json:"name"`
+}
+
+// geminiPart is one part of a Gemini candidate's content.
+type geminiPart struct {
+	FunctionCall *geminiFunctionCall `json:"functionCall"`
+}
+
+// geminiContent is the content of a Gemini candidate.
+type geminiContent struct {
+	Parts []geminiPart `json:"parts"`
+}
+
+// geminiCandidate is one Gemini candidate.
+type geminiCandidate struct {
+	Content geminiContent `json:"content"`
+}
+
 type geminiChunk struct {
-	ModelVersion  string      `json:"modelVersion"`
-	UsageMetadata geminiUsage `json:"usageMetadata"`
-	Candidates    []struct {
-		Content struct {
-			Parts []struct {
-				FunctionCall *struct {
-					Name string `json:"name"`
-				} `json:"functionCall"`
-			} `json:"parts"`
-		} `json:"content"`
-	} `json:"candidates"`
+	ModelVersion  string            `json:"modelVersion"`
+	UsageMetadata geminiUsage       `json:"usageMetadata"`
+	Candidates    []geminiCandidate `json:"candidates"`
 }
 
 func (c geminiChunk) apply(u *Usage) {
